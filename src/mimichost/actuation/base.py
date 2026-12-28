@@ -18,6 +18,7 @@ the timing in the first place.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import time
@@ -25,7 +26,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from mimichost.actuation.protocol import PROTOCOL_VERSION, AgentError, Reply, Request
 from mimichost.models import InputEvent, InputKind, Persona, RunPlan
@@ -37,6 +38,7 @@ __all__ = [
     "DryRunBackend",
     "RecordingBackend",
     "SafetyPolicy",
+    "ScreenStateTransitionError",
     "replay_plan",
 ]
 
@@ -78,9 +80,27 @@ class SafetyPolicy:
             raise ValueError(f"plan has {len(plan.inputs)} events, policy limit {self.max_events}")
 
 
-# --------------------------------------------------------------------------- #
-# Base
-# --------------------------------------------------------------------------- #
+class ScreenStateVerifierLike(Protocol):
+    """Structural interface so ``replay_plan`` can verify screen transitions."""
+
+    def capture_frame(self, backend: ActuationBackend) -> Any: ...
+
+    def verify_transition(
+        self,
+        backend: ActuationBackend,
+        *,
+        before_frame: Any = None,
+    ) -> Any: ...
+
+
+class ScreenStateTransitionError(RuntimeError):
+    """Raised when a screen-state transition check fails during replay.
+
+    Replay is fail-closed by default: an unexpected dialog, error banner,
+    loading timeout, or perception failure stops the plan before the next
+    workflow step.  Pass ``abort_on_state_error=False`` to record the error and
+    continue instead.
+    """
 
 
 @dataclass
@@ -300,7 +320,7 @@ class ActuationBackend(ABC):
         element: dict[str, Any],
         screen: dict[str, Any],
     ) -> tuple[float, float]:
-        """Convert UIA pixel center coordinates to normalised ``[0, 1]`` space."""
+        """Convert UIA, OCR, or vision pixel center coordinates to normalised ``[0, 1]`` space."""
         left = int(screen.get("left", 0))
         top = int(screen.get("top", 0))
         width = max(1, int(screen.get("width", 1920)) - 1)
@@ -410,6 +430,10 @@ class AgentBackend(ActuationBackend):
         super().__init__()
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
+        # Interactive input is latency-sensitive; disable Nagle so small
+        # JSON-lines commands are not coalesced on loopback.
+        with contextlib.suppress(OSError):
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._fh = self._sock.makefile("rwb")
         self._next_id = 1
         self._token = token
@@ -477,6 +501,9 @@ def replay_plan(
     speed: float = 1.0,
     policy: SafetyPolicy | None = None,
     verify_windows: bool = False,
+    state_verifier: ScreenStateVerifierLike | None = None,
+    verify_screen_transitions: bool = False,
+    abort_on_state_error: bool = True,
     on_event: Callable[[InputEvent, int], None] | None = None,
 ) -> BackendStats:
     """Replay a plan through ``backend`` at ``speed`` x real time.
@@ -484,7 +511,14 @@ def replay_plan(
     ``speed <= 0`` replays as fast as possible (useful with the dry-run
     backend).  When ``verify_windows`` is true, ``APP_LAUNCH`` and
     ``APP_SWITCH`` events verify that the target window appeared or gained
-    focus before continuing.  Returns the backend's counters.
+    focus before continuing.  When ``verify_screen_transitions`` is true and
+    ``state_verifier`` is provided, screen state transitions (unexpected
+    dialogs, error banners, loading spinners) are checked at workflow step
+    boundaries (``APP_LAUNCH``, ``APP_SWITCH``, ``MARK``) before continuing.
+    Failures are recorded in ``backend.stats.errors`` and, with the default
+    ``abort_on_state_error=True``, raise :class:`ScreenStateTransitionError`
+    so the next workflow step is never dispatched.  Returns the backend's
+    counters.
     """
     if policy is not None:
         policy.validate_plan(plan)
@@ -508,7 +542,15 @@ def replay_plan(
                     time.sleep(remaining)
                 remaining = target - time.monotonic()
         try:
-            _dispatch(backend, ev, app_execs, policy, verify_windows=verify_windows)
+            _dispatch(
+                backend,
+                ev,
+                app_execs,
+                policy,
+                verify_windows=verify_windows,
+                state_verifier=state_verifier if verify_screen_transitions else None,
+                abort_on_state_error=abort_on_state_error,
+            )
         except PermissionError as exc:
             backend.stats.errors.append(str(exc))
         finally:
@@ -528,6 +570,48 @@ def _app_executables(persona: Persona | None) -> dict[str, str]:
     }
 
 
+def _safe_capture_frame(
+    backend: ActuationBackend,
+    state_verifier: ScreenStateVerifierLike,
+) -> Any:
+    try:
+        return state_verifier.capture_frame(backend)
+    except Exception as exc:
+        backend.stats.errors.append(
+            f"pre-action screenshot failed: {type(exc).__name__}: {exc}"
+        )
+        return None
+
+
+def _check_transition(
+    backend: ActuationBackend,
+    ev: InputEvent,
+    state_verifier: ScreenStateVerifierLike,
+    before_frame: Any,
+    *,
+    abort_on_state_error: bool,
+) -> None:
+    try:
+        result = state_verifier.verify_transition(backend, before_frame=before_frame)
+    except Exception as exc:
+        ok = False
+        status = "perception_error"
+        message = f"{type(exc).__name__}: {exc}"
+    else:
+        ok = bool(getattr(result, "ok", False))
+        status = getattr(result, "status", "unknown")
+        message = getattr(result, "message", "")
+    if ok:
+        return
+    error = (
+        f"screen state verification failed after {ev.kind.value}: {status}"
+        + (f" ({message})" if message else "")
+    )
+    backend.stats.errors.append(error)
+    if abort_on_state_error:
+        raise ScreenStateTransitionError(error)
+
+
 def _dispatch(
     backend: ActuationBackend,
     ev: InputEvent,
@@ -535,6 +619,8 @@ def _dispatch(
     policy: SafetyPolicy | None,
     *,
     verify_windows: bool = False,
+    state_verifier: ScreenStateVerifierLike | None = None,
+    abort_on_state_error: bool = True,
 ) -> None:
     if ev.kind is InputKind.MOUSE_MOVE:
         if ev.x is not None and ev.y is not None:
@@ -560,6 +646,11 @@ def _dispatch(
             return
         if policy is not None:
             policy.check_launch(exe)
+        before_frame = (
+            _safe_capture_frame(backend, state_verifier)
+            if state_verifier is not None
+            else None
+        )
         backend.launch(exe)
         if verify_windows:
             match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
@@ -567,6 +658,14 @@ def _dispatch(
                 backend.stats.errors.append(
                     f"app_launch verification failed: window for {match!r} did not appear"
                 )
+        if state_verifier is not None:
+            _check_transition(
+                backend,
+                ev,
+                state_verifier,
+                before_frame,
+                abort_on_state_error=abort_on_state_error,
+            )
     elif ev.kind is InputKind.APP_SWITCH:
         app_name = ev.app or ""
         exe = app_execs.get(app_name)
@@ -576,8 +675,32 @@ def _dispatch(
             )
             return
         match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
+        before_frame = (
+            _safe_capture_frame(backend, state_verifier)
+            if state_verifier is not None
+            else None
+        )
         backend.focus(match)
         if verify_windows and not backend.verify_focus(match, retries=2):
             backend.stats.errors.append(
                 f"app_switch verification failed: {match!r} did not gain focus"
             )
+        if state_verifier is not None:
+            _check_transition(
+                backend,
+                ev,
+                state_verifier,
+                before_frame,
+                abort_on_state_error=abort_on_state_error,
+            )
+    elif ev.kind is InputKind.MARK and state_verifier is not None:
+        # MARK has no action of its own; capture a fresh pre-check frame so
+        # TransitionExpectation(require_change=True) cannot silently pass.
+        before_frame = _safe_capture_frame(backend, state_verifier)
+        _check_transition(
+            backend,
+            ev,
+            state_verifier,
+            before_frame,
+            abort_on_state_error=abort_on_state_error,
+        )
