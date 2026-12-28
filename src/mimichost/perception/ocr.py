@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import shutil
@@ -754,11 +755,11 @@ def _parse_optional_bbox(
 ) -> BoundingBox | None:
     if not all(k in data for k in ("left", "top", "width", "height")):
         return None
+    raw_vals = (data["left"], data["top"], data["width"], data["height"])
+    if any(isinstance(v, bool) for v in raw_vals):
+        return None
     try:
-        left_f = float(data["left"])
-        top_f = float(data["top"])
-        width_f = float(data["width"])
-        height_f = float(data["height"])
+        left_f, top_f, width_f, height_f = (float(v) for v in raw_vals)
     except (TypeError, ValueError):
         return None
     if normalized:
@@ -766,6 +767,8 @@ def _parse_optional_bbox(
         top_f *= image_height
         width_f *= image_width
         height_f *= image_height
+    if not all(math.isfinite(v) for v in (left_f, top_f, width_f, height_f)):
+        return None
     if width_f <= 0 or height_f <= 0:
         return None
     return BoundingBox(

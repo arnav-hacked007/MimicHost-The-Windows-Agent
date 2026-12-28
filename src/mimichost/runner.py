@@ -127,6 +127,14 @@ class SimulationRunner:
         if window is None:
             return self._empty_plan(day, start)
 
+        self._elapsed_ms = 0.0
+        self._cursor = _Cursor(self.config.desktop[0] * 0.5, self.config.desktop[1] * 0.55)
+        self._current_app = None
+        self._open_apps.clear()
+        self._inputs.clear()
+        self._events.clear()
+        self._workflows_done.clear()
+        self._next_distraction = None
         self._origin = max(start_naive or window.start, window.start)
         end_limit = min(window.end, self._origin + timedelta(seconds=self.config.max_session_seconds))
         if duration_s is not None:

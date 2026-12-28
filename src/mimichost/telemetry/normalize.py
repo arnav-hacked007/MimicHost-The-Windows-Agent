@@ -206,7 +206,30 @@ def parse_csv(path: str | Path) -> list[TelemetryEvent]:
             payload = row.get("Payload") or row.get("PayloadData1") or ""
             merged: dict[str, Any] = dict(row)
             for extra in (payload, row.get("PayloadData2", ""), row.get("PayloadData3", "")):
-                if isinstance(extra, str) and ":" in extra:
+                if not isinstance(extra, str):
+                    continue
+                stripped = extra.strip()
+                if stripped.startswith("{"):
+                    try:
+                        parsed = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        event_data = parsed.get("EventData")
+                        if isinstance(event_data, dict):
+                            data_items = event_data.get("Data")
+                            if isinstance(data_items, list):
+                                for item in data_items:
+                                    if isinstance(item, dict) and "@Name" in item:
+                                        merged.setdefault(str(item["@Name"]), item.get("#text", ""))
+                            else:
+                                for k, v in event_data.items():
+                                    merged.setdefault(str(k), v)
+                        else:
+                            for k, v in parsed.items():
+                                merged.setdefault(str(k), v)
+                        continue
+                if ":" in extra:
                     for part in re.split(r"[;\n]", extra):
                         if ":" in part:
                             k, _, v = part.partition(":")

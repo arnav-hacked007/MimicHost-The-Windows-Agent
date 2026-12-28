@@ -32,7 +32,7 @@ dependencies = [
 ui = ["fastapi>=0.110", "uvicorn>=0.29"]
 analytics = ["duckdb>=1.0"]
 windows = ["pywin32>=306; sys_platform == 'win32'", "python-evtx>=0.7; sys_platform == 'win32'"]
-dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.5", "mypy>=1.10"]
+dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.5", "mypy>=1.10", "pillow>=10.0"]
 all = ["mimichost[ui,analytics,dev]"]
 
 [project.scripts]

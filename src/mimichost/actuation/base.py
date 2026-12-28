@@ -64,7 +64,11 @@ class SafetyPolicy:
         if not self.allow_launch:
             raise PermissionError("process launching is disabled by the safety policy")
         name = executable.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-        if name not in self.allowed_executables:
+        allowed = {
+            entry.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            for entry in self.allowed_executables
+        }
+        if name not in allowed:
             raise PermissionError(f"{name!r} is not in the allow-list: {sorted(self.allowed_executables)}")
 
     def check_aborted(self) -> None:

@@ -2,7 +2,16 @@ using System.Net;
 using MimicHost.Agent;
 using MimicHost.Agent.Input;
 
-var options = Options.Parse(args);
+Options options;
+try
+{
+    options = Options.Parse(args);
+}
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 2;
+}
 
 if (options.ShowHelp)
 {
