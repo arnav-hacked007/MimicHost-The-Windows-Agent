@@ -116,6 +116,17 @@ public sealed class SendInputBackend : IInputBackend
     {
         if (!KeyMap.TryResolve(key, out ushort vk, out bool extended))
         {
+            if (key.Length == 1 && !char.IsControl(key[0]) && !char.IsSurrogate(key[0]))
+            {
+                SendUnicode(key[0], down);
+                return;
+            }
+            if (key.Length == 2 && char.IsSurrogatePair(key, 0))
+            {
+                SendUnicode(key[0], down);
+                SendUnicode(key[1], down);
+                return;
+            }
             throw new ArgumentException($"unmapped key '{key}'");
         }
 

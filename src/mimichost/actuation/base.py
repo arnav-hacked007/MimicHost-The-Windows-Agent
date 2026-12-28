@@ -118,7 +118,11 @@ class ActuationBackend(ABC):
 
     def button(self, button: str, down: bool, x: float | None = None, y: float | None = None) -> dict[str, Any]:
         self.stats.clicks += 1
-        return self.execute("button", button=button, down=down, x=x, y=y)
+        args: dict[str, Any] = {"button": button, "down": down}
+        if x is not None and y is not None:
+            args["x"] = x
+            args["y"] = y
+        return self.execute("button", **args)
 
     def wheel(self, delta: int) -> dict[str, Any]:
         return self.execute("wheel", delta=delta)
@@ -394,9 +398,16 @@ class RecordingBackend(ActuationBackend):
             if len(self.inner.stats.errors) > before_errors:
                 self.stats.errors.extend(self.inner.stats.errors[before_errors:])
 
+    @property
+    def info(self) -> dict[str, Any] | None:
+        inner_info = getattr(self.inner, "info", None)
+        return inner_info if isinstance(inner_info, dict) else None
+
     def close(self) -> None:
-        self._fh.close()
-        self.inner.close()
+        try:
+            self._fh.close()
+        finally:
+            self.inner.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -421,7 +432,11 @@ class AgentBackend(ActuationBackend):
         self._fh = self._sock.makefile("rwb")
         self._next_id = 1
         self._token = token
-        info = self.call("hello", version=PROTOCOL_VERSION, token=token)
+        try:
+            info = self.call("hello", version=PROTOCOL_VERSION, token=token)
+        except Exception:
+            self.close()
+            raise
         self.info = info
         self._capabilities = set(info.get("capabilities", []))
 

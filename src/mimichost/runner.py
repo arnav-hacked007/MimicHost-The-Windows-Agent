@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from mimichost.kinematics import KeyboardModel, MouseEvent, PointerModel
+from mimichost.kinematics.pointer import Desktop
 from mimichost.models import (
     ActionKind,
     ActionSpec,
@@ -77,7 +78,11 @@ class SimulationRunner:
         self.circadian = CircadianEngine(persona)
         self.scheduler = SessionScheduler(persona, self.seeded.stream("policy"), self.circadian)
         self.keyboard = KeyboardModel(persona, self.seeded.stream("typing"))
-        self.pointer = PointerModel(persona, self.seeded.stream("pointer"))
+        self.pointer = PointerModel(
+            persona,
+            self.seeded.stream("pointer"),
+            desktop=Desktop(*self.config.desktop),
+        )
         self._content_rng = self.seeded.stream("content")
         self.content = ContentProvider(persona, random.Random(self._content_rng.random()))
 
@@ -115,13 +120,15 @@ class SimulationRunner:
         duration_s: float | None = None,
     ) -> RunPlan:
         """Simulate until the working day ends, the deadline passes or caps hit."""
-        day = day or date.today()
+        tz = start.tzinfo if start is not None else None
+        start_naive = start.replace(tzinfo=None) if start is not None and tz is not None else start
+        day = day or (start_naive.date() if start_naive is not None else date.today())
         window = self.scheduler.window_for(day)
         if window is None:
             return self._empty_plan(day, start)
 
-        self._origin = max(start or window.start, window.start)
-        end_limit = window.end
+        self._origin = max(start_naive or window.start, window.start)
+        end_limit = min(window.end, self._origin + timedelta(seconds=self.config.max_session_seconds))
         if duration_s is not None:
             end_limit = min(end_limit, self._origin + timedelta(seconds=duration_s))
         self._deadline = end_limit
@@ -146,11 +153,13 @@ class SimulationRunner:
                 self._idle()
 
         self._note("session_end", "Session ends", workflows=len(self._workflows_done))
+        started_at = self._origin.replace(tzinfo=tz) if tz is not None else self._origin
+        finished_at = self.now.replace(tzinfo=tz) if tz is not None else self.now
         return RunPlan(
             run_id=f"run-{uuid.uuid4().hex[:12]}",
             persona_id=self.persona.persona_id,
-            started_at=self._origin,
-            finished_at=self.now,
+            started_at=started_at,
+            finished_at=finished_at,
             inputs=tuple(self._inputs),
             events=tuple(self._events),
             workflow_ids=tuple(self._workflows_done),
@@ -304,8 +313,8 @@ class SimulationRunner:
     def _focus_or_launch(self, app: AppKind) -> None:
         if app is self._current_app:
             return
-        # Reuse an already-open window half the time instead of relaunching.
-        if self._current_app is not None and self._content_rng.random() < 0.55:
+        # Reuse an already-open window instead of relaunching.
+        if app in self._open_apps:
             self._focus(app)
         else:
             self._launch(app)
@@ -376,7 +385,8 @@ class SimulationRunner:
             notches=notches,
         )
         self._add_mouse(events)
-        self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
+        if events:
+            self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
         self._sync_state()
 
     def _read(self, action: ActionSpec) -> None:

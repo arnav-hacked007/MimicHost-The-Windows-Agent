@@ -80,6 +80,7 @@ def _parse_time(value: Any) -> datetime:
             )
         return datetime.fromtimestamp(value, tz=timezone.utc)
     text = str(value).strip()
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%S%z",
@@ -135,6 +136,12 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
             ),
         )
     )
+    has_new_pid = _first(record, ("NewProcessId",)) not in ("", None)
+    parent_pid_keys = (
+        (SysmonFields.PARENT_PROCESS_ID, "ProcessId")
+        if has_new_pid
+        else (SysmonFields.PARENT_PROCESS_ID,)
+    )
     return TelemetryEvent(
         ts=_parse_time(_first(record, _TIME_KEYS, 0)),
         channel=channel,
@@ -144,8 +151,8 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
         image=image,
         parent_image=parent,
         command_line=str(_first(record, (SysmonFields.COMMAND_LINE, "command_line"))),
-        process_id=_maybe_int(_first(record, (SysmonFields.PROCESS_ID, "NewProcessId"))),
-        parent_process_id=_maybe_int(_first(record, (SysmonFields.PARENT_PROCESS_ID, "ProcessId"))),
+        process_id=_maybe_int(_first(record, ("NewProcessId", SysmonFields.PROCESS_ID))),
+        parent_process_id=_maybe_int(_first(record, parent_pid_keys)),
         target=target,
         raw={k: _stringify(v) for k, v in record.items()},
     )
@@ -180,8 +187,11 @@ def parse_jsonl(path: str | Path) -> list[TelemetryEvent]:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(rec, dict) and "Event" in rec and isinstance(rec["Event"], dict):
-                rec = {**rec["Event"], **rec.get("EventData", {})}
+            if not isinstance(rec, dict):
+                continue
+            if "Event" in rec and isinstance(rec["Event"], dict):
+                event_data = rec.get("EventData")
+                rec = {**rec["Event"], **(event_data if isinstance(event_data, dict) else {})}
             out.append(normalise_record(rec))
     out.sort(key=lambda e: e.ts)
     return out

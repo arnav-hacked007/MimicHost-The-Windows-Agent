@@ -307,7 +307,8 @@ public sealed class AgentServer : IDisposable
             {
                 string button = ArgString(request, "button") ?? "left";
                 bool down = ArgBool(request, "down");
-                if (args.ContainsKey("x") && args.ContainsKey("y"))
+                if (args.TryGetValue("x", out var xv) && xv.ValueKind == JsonValueKind.Number &&
+                    args.TryGetValue("y", out var yv) && yv.ValueKind == JsonValueKind.Number)
                 {
                     var (x, y) = NormalisedPoint(args);
                     _input.Move(x, y);
