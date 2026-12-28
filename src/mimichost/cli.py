@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -41,6 +43,17 @@ app = typer.Typer(
     rich_markup_mode="rich",
     help="MimicHost — neuromorphic Windows telemetry & persona simulation engine.",
 )
+
+# Windows legacy consoles default to code pages such as cp1252, which cannot
+# encode the Unicode characters rich renders (spinners, em dashes).  Replace
+# unencodable glyphs instead of crashing when output is piped or the code page
+# lacks the glyphs.  This is a no-op on UTF-8 capable terminals.
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            with contextlib.suppress(Exception):
+                _stream.reconfigure(errors="replace")
+
 console = Console()
 
 
