@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from mimichost.kinematics import KeyboardModel, MouseEvent, PointerModel
+from mimichost.kinematics.pointer import Desktop
 from mimichost.models import (
     ActionKind,
     ActionSpec,
@@ -77,7 +78,11 @@ class SimulationRunner:
         self.circadian = CircadianEngine(persona)
         self.scheduler = SessionScheduler(persona, self.seeded.stream("policy"), self.circadian)
         self.keyboard = KeyboardModel(persona, self.seeded.stream("typing"))
-        self.pointer = PointerModel(persona, self.seeded.stream("pointer"))
+        self.pointer = PointerModel(
+            persona,
+            self.seeded.stream("pointer"),
+            desktop=Desktop(*self.config.desktop),
+        )
         self._content_rng = self.seeded.stream("content")
         self.content = ContentProvider(persona, random.Random(self._content_rng.random()))
 
@@ -115,13 +120,23 @@ class SimulationRunner:
         duration_s: float | None = None,
     ) -> RunPlan:
         """Simulate until the working day ends, the deadline passes or caps hit."""
-        day = day or date.today()
+        tz = start.tzinfo if start is not None else None
+        start_naive = start.replace(tzinfo=None) if start is not None and tz is not None else start
+        day = day or (start_naive.date() if start_naive is not None else date.today())
         window = self.scheduler.window_for(day)
         if window is None:
             return self._empty_plan(day, start)
 
-        self._origin = max(start or window.start, window.start)
-        end_limit = window.end
+        self._elapsed_ms = 0.0
+        self._cursor = _Cursor(self.config.desktop[0] * 0.5, self.config.desktop[1] * 0.55)
+        self._current_app = None
+        self._open_apps.clear()
+        self._inputs.clear()
+        self._events.clear()
+        self._workflows_done.clear()
+        self._next_distraction = None
+        self._origin = max(start_naive or window.start, window.start)
+        end_limit = min(window.end, self._origin + timedelta(seconds=self.config.max_session_seconds))
         if duration_s is not None:
             end_limit = min(end_limit, self._origin + timedelta(seconds=duration_s))
         self._deadline = end_limit
@@ -139,18 +154,20 @@ class SimulationRunner:
                 self._take_lunch(window)
                 continue
             if self._distraction_due():
-                self._run_distraction()
+                self._run_distraction(end_limit)
                 continue
             self._run_workflow(end_limit)
             if self.now < end_limit:
                 self._idle()
 
         self._note("session_end", "Session ends", workflows=len(self._workflows_done))
+        started_at = self._origin.replace(tzinfo=tz) if tz is not None else self._origin
+        finished_at = self.now.replace(tzinfo=tz) if tz is not None else self.now
         return RunPlan(
             run_id=f"run-{uuid.uuid4().hex[:12]}",
             persona_id=self.persona.persona_id,
-            started_at=self._origin,
-            finished_at=self.now,
+            started_at=started_at,
+            finished_at=finished_at,
             inputs=tuple(self._inputs),
             events=tuple(self._events),
             workflow_ids=tuple(self._workflows_done),
@@ -182,15 +199,22 @@ class SimulationRunner:
                     break
                 self._execute(action)
             if self._distraction_due():
-                self._run_distraction()
+                self._run_distraction(end_limit)
         self._note("task_end", template.name, template=template.template_id,
                    expected_s=round(walker.stats.expected_seconds, 1))
 
-    def _run_distraction(self) -> None:
+    def _run_distraction(self, end_limit: datetime | None = None) -> None:
+        limit = end_limit if end_limit is not None else self._deadline
         template = self.scheduler.distraction_template()
         self._note("distraction", template.name, template=template.template_id)
         for node in DagWalker(template, self.seeded.stream("distraction")):
+            if (limit is not None and self.now >= limit) or len(self._inputs) >= self.config.max_events:
+                break
+            if node.app is not None and node.app is not self._current_app:
+                self._focus_or_launch(node.app)
             for action in node.actions:
+                if (limit is not None and self.now >= limit) or len(self._inputs) >= self.config.max_events:
+                    break
                 self._execute(action)
         self._next_distraction = None
 
@@ -297,8 +321,8 @@ class SimulationRunner:
     def _focus_or_launch(self, app: AppKind) -> None:
         if app is self._current_app:
             return
-        # Reuse an already-open window half the time instead of relaunching.
-        if self._current_app is not None and self._content_rng.random() < 0.55:
+        # Reuse an already-open window instead of relaunching.
+        if app in self._open_apps:
             self._focus(app)
         else:
             self._launch(app)
@@ -369,7 +393,8 @@ class SimulationRunner:
             notches=notches,
         )
         self._add_mouse(events)
-        self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
+        if events:
+            self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
         self._sync_state()
 
     def _read(self, action: ActionSpec) -> None:

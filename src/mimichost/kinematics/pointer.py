@@ -29,7 +29,7 @@ from mimichost.kinematics.tremor import PinkNoise, TremorModel
 from mimichost.kinematics.windmouse import windmouse_params_for_distance, windmouse_path
 from mimichost.models import Persona, clamp
 
-__all__ = ["MouseEvent", "PointerModel", "PointingResult"]
+__all__ = ["Desktop", "MouseEvent", "PointerModel", "PointingResult"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +70,9 @@ class _Desktop:
 
     def clamp_point(self, p: tuple[float, float]) -> tuple[float, float]:
         return (clamp(p[0], 0.0, self.width - 1.0), clamp(p[1], 0.0, self.height - 1.0))
+
+
+Desktop = _Desktop
 
 
 class PointerModel:
@@ -243,9 +246,11 @@ class PointerModel:
         dwell = rng.uniform(64.0, 132.0)  # type: ignore[attr-defined]
         presses = 2 if double else 1
         t = t_ms
+        down_x, down_y = self.desktop.clamp_point((x + jx, y + jy))
+        up_x, up_y = self.desktop.clamp_point((x + jx * 0.6, y + jy * 0.6))
         for i in range(presses):
-            out.append(MouseEvent(t, x + jx, y + jy, "down", button))
-            out.append(MouseEvent(t + dwell, x + jx * 0.6, y + jy * 0.6, "up", button))
+            out.append(MouseEvent(t, down_x, down_y, "down", button))
+            out.append(MouseEvent(t + dwell, up_x, up_y, "up", button))
             if i + 1 < presses:
                 t += dwell + rng.uniform(72.0, 118.0)  # type: ignore[attr-defined]
         return out
@@ -259,7 +264,7 @@ class PointerModel:
         button: Literal["left", "right", "middle"] = "left",
     ) -> PointingResult:
         result = self.move_to(start, end, start_ms=t_ms, target_width_px=8.0)
-        x0, y0 = start
+        x0, y0 = self.desktop.clamp_point(start)
         down = MouseEvent(t_ms, x0, y0, "down", button)
         up = MouseEvent(result.events[-1].t_ms + self.rng.uniform(70.0, 140.0),  # type: ignore[attr-defined]
                         result.events[-1].x, result.events[-1].y, "up", button)

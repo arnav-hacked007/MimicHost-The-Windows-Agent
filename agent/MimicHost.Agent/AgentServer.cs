@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -29,6 +30,11 @@ public sealed class AgentServer : IDisposable
     private readonly IInputBackend _input;
     private readonly Version _version;
     private readonly DateTime _started = DateTime.UtcNow;
+    private readonly object _clientLock = new();
+    private readonly object _dispatchLock = new();
+    private ClientSession? _activeSession;
+    private Task? _activeTask;
+    private long _activeGeneration;
     private volatile bool _abort;
 
     public AgentServer(string bind, int port, AgentPolicy policy, IInputBackend input, Version version)
@@ -45,117 +51,239 @@ public sealed class AgentServer : IDisposable
         _listener.Start();
         Log($"listening on {_listener.LocalEndpoint} backend={_input.Name}");
 
-        cancellation.Register(() =>
+        using var cancellationRegistration = cancellation.Register(() =>
         {
             _abort = true;
-            try { _listener.Stop(); } catch (SocketException) { }
+            try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+            CancelActiveClient();
         });
 
-        while (!cancellation.IsCancellationRequested && !_abort)
+        try
         {
-            TcpClient client;
-            try
+            while (!cancellation.IsCancellationRequested && !_abort)
             {
-                client = _listener.AcceptTcpClient();
-            }
-            catch (SocketException) when (_abort || cancellation.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
+                TcpClient client;
+                try
+                {
+                    client = _listener.AcceptTcpClient();
+                }
+                catch (SocketException) when (_abort || cancellation.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
 
-            using (client)
-            {
                 client.NoDelay = true;
-                HandleClient(client);
+                long generation;
+                ClientSession? previous;
+                lock (_clientLock)
+                {
+                    generation = ++_activeGeneration;
+                    previous = _activeSession;
+                    var session = new ClientSession(generation);
+                    _activeSession = session;
+                    _activeTask = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try
+                            {
+                                await HandleClientAsync(client, session);
+                            }
+                            finally
+                            {
+                                session.DisposeCancellation();
+                            }
+                        }
+                    });
+                }
+
+                if (previous is not null)
+                {
+                    Log("replacing active client with new connection");
+                    previous.Cancel();
+                }
+            }
+        }
+        finally
+        {
+            Task? lastTask;
+            lock (_clientLock)
+            {
+                lastTask = _activeTask;
+            }
+            CancelActiveClient();
+            if (lastTask is not null)
+            {
+                try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
             }
         }
 
         Log("stopped");
     }
 
-    private void HandleClient(TcpClient client)
+    private bool IsCurrentClient(long generation)
     {
-        Log($"client connected from {client.Client.RemoteEndPoint}");
-        using var stream = client.GetStream();
-        using var reader = new StreamReader(stream, new UTF8Encoding(false));
-        using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-        bool authenticated = string.IsNullOrEmpty(_policy.Token);
-
-        while (!_abort)
+        lock (_clientLock)
         {
-            string? line = reader.ReadLine();
-            if (line is null) break;
-            if (line.Length == 0) continue;
+            return _activeGeneration == generation;
+        }
+    }
 
-            AgentRequest? request;
-            try
+    private void CancelActiveClient()
+    {
+        ClientSession? current;
+        lock (_clientLock)
+        {
+            current = _activeSession;
+            _activeSession = null;
+        }
+        current?.Cancel();
+    }
+
+    private async Task HandleClientAsync(TcpClient client, ClientSession session)
+    {
+        long generation = session.Generation;
+        var clientToken = session.Cancellation.Token;
+        try
+        {
+            if (_abort || !IsCurrentClient(generation) || clientToken.IsCancellationRequested)
             {
-                request = Json.Deserialize<AgentRequest>(line);
-            }
-            catch (JsonException ex)
-            {
-                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, $"malformed json: {ex.Message}")));
-                continue;
+                return;
             }
 
-            if (request is null)
-            {
-                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, "empty request")));
-                continue;
-            }
+            Log($"client connected from {client.Client.RemoteEndPoint}");
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, new UTF8Encoding(false));
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            bool authenticated = string.IsNullOrEmpty(_policy.Token);
 
-            AgentReply reply;
-            try
+            while (!_abort && IsCurrentClient(generation) && !clientToken.IsCancellationRequested)
             {
-                if (request.Op == "hello")
+                string? line = await reader.ReadLineAsync(clientToken);
+                if (line is null) break;
+                if (line.Length == 0) continue;
+
+                AgentRequest? request;
+                try
                 {
-                    string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
-                    if (tokenError is not null)
+                    request = Json.Deserialize<AgentRequest>(line);
+                }
+                catch (JsonException ex)
+                {
+                    writer.WriteLine(Json.Serialize(AgentReply.Failure(0, $"malformed json: {ex.Message}")));
+                    continue;
+                }
+
+                if (request is null)
+                {
+                    writer.WriteLine(Json.Serialize(AgentReply.Failure(0, "empty request")));
+                    continue;
+                }
+
+                AgentReply? reply = null;
+                try
+                {
+                    if (request.Op == "hello")
                     {
-                        reply = AgentReply.Failure(request.Id, tokenError);
+                        string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
+                        if (tokenError is not null)
+                        {
+                            reply = AgentReply.Failure(request.Id, tokenError);
+                        }
+                        else
+                        {
+                            authenticated = true;
+                            reply = AgentReply.Success(request.Id, Info());
+                        }
+                    }
+                    else if (!authenticated)
+                    {
+                        reply = AgentReply.Failure(request.Id, "handshake required");
+                    }
+                    else if (request.Op == "sleep")
+                    {
+                        reply = CheckSessionLimit(request.Id);
+                        if (reply is null)
+                        {
+                            int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
+                            await Task.Delay(ms, clientToken);
+                            reply = AgentReply.Success(request.Id);
+                        }
                     }
                     else
                     {
-                        authenticated = true;
-                        reply = AgentReply.Success(request.Id, Info());
+                        lock (_dispatchLock)
+                        {
+                            if (!IsCurrentClient(generation) || _abort || clientToken.IsCancellationRequested) break;
+                            reply = Dispatch(request);
+                        }
                     }
                 }
-                else if (!authenticated)
+                catch (OperationCanceledException) when (clientToken.IsCancellationRequested || _abort)
                 {
-                    reply = AgentReply.Failure(request.Id, "handshake required");
+                    break;
                 }
-                else
+                catch (Exception ex)
                 {
-                    reply = Dispatch(request);
+                    Log($"error on '{request.Op}': {ex.Message}");
+                    reply = AgentReply.Failure(request.Id, ex.Message);
                 }
-            }
-            catch (Exception ex)
-            {
-                Log($"error on '{request.Op}': {ex.Message}");
-                reply = AgentReply.Failure(request.Id, ex.Message);
-            }
 
-            writer.WriteLine(Json.Serialize(reply));
+                if (reply is null || !IsCurrentClient(generation) || clientToken.IsCancellationRequested) break;
+                writer.WriteLine(Json.Serialize(reply));
 
-            if (!reply.Ok && (reply.Error?.Contains("stopping") ?? false))
-            {
-                break;
+                if (_abort)
+                {
+                    try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+                    break;
+                }
             }
         }
-
-        Log("client disconnected");
+        catch (OperationCanceledException) when (clientToken.IsCancellationRequested || _abort)
+        {
+            // Client was replaced or server is shutting down.
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            if (IsCurrentClient(generation) && !clientToken.IsCancellationRequested && !_abort)
+            {
+                Log($"client stream closed: {ex.Message}");
+            }
+        }
+        finally
+        {
+            lock (_clientLock)
+            {
+                if (_activeSession == session)
+                {
+                    _activeSession = null;
+                }
+            }
+            Log("client disconnected");
+        }
     }
 
-    private AgentReply Dispatch(AgentRequest request)
+    private AgentReply? CheckSessionLimit(long requestId)
     {
         if (DateTime.UtcNow - _started > _policy.MaxSession)
         {
             _abort = true;
-            return AgentReply.Failure(request.Id, "session limit reached; stopping");
+            return AgentReply.Failure(requestId, "session limit reached; stopping");
+        }
+
+        return null;
+    }
+
+    private AgentReply Dispatch(AgentRequest request)
+    {
+        var limitError = CheckSessionLimit(request.Id);
+        if (limitError is not null)
+        {
+            return limitError;
         }
 
         var args = request.Args;
@@ -178,7 +306,8 @@ public sealed class AgentServer : IDisposable
             {
                 string button = ArgString(request, "button") ?? "left";
                 bool down = ArgBool(request, "down");
-                if (args.ContainsKey("x") && args.ContainsKey("y"))
+                if (args.TryGetValue("x", out var xv) && xv.ValueKind == JsonValueKind.Number &&
+                    args.TryGetValue("y", out var yv) && yv.ValueKind == JsonValueKind.Number)
                 {
                     var (x, y) = NormalisedPoint(args);
                     _input.Move(x, y);
@@ -214,12 +343,94 @@ public sealed class AgentServer : IDisposable
                     : AgentReply.Failure(request.Id, $"no visible window matching '{match}'");
             }
 
-            case "sleep":
+            case "windows":
+                return AgentReply.Success(request.Id, new() { ["windows"] = WindowManager.ListWindows() });
+
+            case "active_window":
+                return AgentReply.Success(request.Id, new() { ["window"] = WindowManager.GetActiveWindow() });
+
+            case "screenshot":
             {
-                int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
-                Thread.Sleep(ms);
-                return AgentReply.Success(request.Id);
+                var cap = ScreenCapture.Capture(
+                    ArgNullableInt(request, "x"),
+                    ArgNullableInt(request, "y"),
+                    ArgNullableInt(request, "width"),
+                    ArgNullableInt(request, "height"));
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["png_base64"] = cap.PngBase64,
+                    ["left"] = cap.Left,
+                    ["top"] = cap.Top,
+                    ["width"] = cap.Width,
+                    ["height"] = cap.Height,
+                });
             }
+
+            case "ui_tree":
+            {
+                long? hwnd = ArgNullableLong(request, "hwnd");
+                int maxDepth = ArgNullableInt(request, "max_depth") ?? 4;
+                int maxNodes = ArgNullableInt(request, "max_nodes") ?? 200;
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["elements"] = UiAutomationManager.ListTree(hwnd, maxDepth, maxNodes),
+                });
+            }
+
+            case "ui_find":
+            {
+                var elements = UiAutomationManager.FindElements(
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"),
+                    maxDepth: ArgNullableInt(request, "max_depth") ?? 6,
+                    maxResults: ArgNullableInt(request, "max_results") ?? 20);
+                return AgentReply.Success(request.Id, new() { ["elements"] = elements });
+            }
+
+            case "ui_invoke":
+            {
+                var result = UiAutomationManager.InvokeElement(
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"));
+                if (result is null)
+                {
+                    return AgentReply.Failure(request.Id, "no matching enabled UI element found");
+                }
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["invoked"] = result.Invoked,
+                    ["method"] = result.Method,
+                    ["element"] = result.Element,
+                });
+            }
+
+            case "ui_set_text":
+            {
+                string text = ArgString(request, "text")
+                    ?? ArgString(request, "value")
+                    ?? throw new ArgumentException("text is required");
+                var element = UiAutomationManager.SetElementText(
+                    value: text,
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"));
+                if (element is null)
+                {
+                    return AgentReply.Failure(request.Id, "no matching enabled UI element found");
+                }
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["set"] = true,
+                    ["element"] = element,
+                });
+            }
+
+            // "sleep" is handled in HandleClientAsync outside _dispatchLock.
 
             case "abort":
                 _abort = true;
@@ -249,6 +460,10 @@ public sealed class AgentServer : IDisposable
             if (explorer is int parent)
             {
                 pid = ProcessLauncher.LaunchWithParent(executable, arguments, parent);
+            }
+            if (pid is null)
+            {
+                Log($"parent-spoofed launch failed for '{executable}'; falling back to shell");
             }
         }
 
@@ -294,7 +509,10 @@ public sealed class AgentServer : IDisposable
         },
         ["capabilities"] = new[]
         {
-            "move", "button", "wheel", "key", "text", "launch", "focus", "sleep", "abort",
+            "move", "button", "wheel", "key", "text", "launch", "focus",
+            "windows", "active_window", "screenshot",
+            "ui_tree", "ui_find", "ui_invoke", "ui_set_text",
+            "sleep", "abort",
         },
         ["launch_enabled"] = _policy.AllowLaunch,
         ["uptime_s"] = (DateTime.UtcNow - _started).TotalSeconds,
@@ -302,8 +520,8 @@ public sealed class AgentServer : IDisposable
 
     private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
     {
-        double nx = args.TryGetValue("x", out var xv) ? xv.GetDouble() : 0.5;
-        double ny = args.TryGetValue("y", out var yv) ? yv.GetDouble() : 0.5;
+        double nx = ReadNormalisedCoord(args, "x");
+        double ny = ReadNormalisedCoord(args, "y");
         nx = Math.Clamp(nx, 0.0, 1.0);
         ny = Math.Clamp(ny, 0.0, 1.0);
 
@@ -312,6 +530,19 @@ public sealed class AgentServer : IDisposable
         int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
         int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
         return (left + (int)(nx * (width - 1)), top + (int)(ny * (height - 1)));
+    }
+
+    private static double ReadNormalisedCoord(Dictionary<string, JsonElement> args, string name)
+    {
+        if (!args.TryGetValue(name, out var value))
+        {
+            return 0.5;
+        }
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out double coord) || !double.IsFinite(coord))
+        {
+            throw new ArgumentException($"coordinate '{name}' must be a finite number");
+        }
+        return coord;
     }
 
     private static string? ArgString(AgentRequest request, string name) =>
@@ -327,14 +558,66 @@ public sealed class AgentServer : IDisposable
     private static int ArgInt(AgentRequest request, string name) =>
         request.Args.TryGetValue(name, out var value) && value.TryGetInt32(out int i) ? i : 0;
 
+    private static int? ArgNullableInt(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) && value.TryGetInt32(out int i) ? i : null;
+
+    private static long? ArgNullableLong(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) && value.TryGetInt64(out long l) ? l : null;
+
     private static void Log(string message) =>
         Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");
 
     public void Dispose()
     {
         _abort = true;
-        try { _listener.Stop(); } catch (SocketException) { }
+        try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+        CancelActiveClient();
+        Task? lastTask;
+        lock (_clientLock)
+        {
+            lastTask = _activeTask;
+        }
+        if (lastTask is not null)
+        {
+            try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
+        }
         _input.Dispose();
+    }
+
+    private sealed class ClientSession
+    {
+        private readonly object _cancelLock = new();
+        private bool _disposed;
+
+        public ClientSession(long generation)
+        {
+            Generation = generation;
+            Cancellation = new CancellationTokenSource();
+        }
+
+        public long Generation { get; }
+        public CancellationTokenSource Cancellation { get; }
+
+        public void Cancel()
+        {
+            lock (_cancelLock)
+            {
+                if (!_disposed)
+                {
+                    Cancellation.Cancel();
+                }
+            }
+        }
+
+        public void DisposeCancellation()
+        {
+            lock (_cancelLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                Cancellation.Dispose();
+            }
+        }
     }
 
     [DllImport("user32.dll")]

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -31,16 +32,22 @@ public static class ProcessLauncher
         if (parent == IntPtr.Zero) return null;
 
         IntPtr attributeList = IntPtr.Zero;
+        bool attributeListInitialized = false;
         IntPtr parentValue = IntPtr.Zero;
         try
         {
             nuint size = 0;
             InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+            if (size == 0)
+            {
+                return null;
+            }
             attributeList = Marshal.AllocHGlobal((int)size);
             if (!InitializeProcThreadAttributeList(attributeList, 1, 0, ref size))
             {
                 return null;
             }
+            attributeListInitialized = true;
 
             // UpdateProcThreadAttribute expects a pointer to the attribute
             // value, not the handle itself.
@@ -69,9 +76,12 @@ public static class ProcessLauncher
                 lpAttributeList = attributeList,
             };
 
-            var commandLine = new StringBuilder($"\"{executable}\" {arguments}".TrimEnd());
+            string? applicationName = ResolveExecutable(executable);
+            string quotedExe = $"\"{(applicationName ?? executable).Replace("\"", "")}\"";
+            var commandLine = new StringBuilder(
+                string.IsNullOrEmpty(arguments) ? quotedExe : $"{quotedExe} {arguments}");
             bool created = CreateProcess(
-                executable,
+                applicationName,
                 commandLine,
                 IntPtr.Zero,
                 IntPtr.Zero,
@@ -96,7 +106,10 @@ public static class ProcessLauncher
             }
             if (attributeList != IntPtr.Zero)
             {
-                DeleteProcThreadAttributeList(attributeList);
+                if (attributeListInitialized)
+                {
+                    DeleteProcThreadAttributeList(attributeList);
+                }
                 Marshal.FreeHGlobal(attributeList);
             }
             CloseHandle(parent);
@@ -174,6 +187,41 @@ public static class ProcessLauncher
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+
+    private static string? ResolveExecutable(string executable)
+    {
+        if (Path.IsPathFullyQualified(executable))
+        {
+            return executable;
+        }
+
+        if (File.Exists(executable) &&
+            (Path.IsPathRooted(executable) ||
+             Path.HasExtension(executable) ||
+             executable.Contains(Path.DirectorySeparatorChar) ||
+             executable.Contains(Path.AltDirectorySeparatorChar)))
+        {
+            return Path.GetFullPath(executable);
+        }
+
+        var buffer = new StringBuilder(32768);
+        uint len = SearchPath(null, executable, ".exe", (uint)buffer.Capacity, buffer, out _);
+        if (len > 0 && len < buffer.Capacity)
+        {
+            return buffer.ToString();
+        }
+
+        return null;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint SearchPath(
+        string? path,
+        string fileName,
+        string? extension,
+        uint bufferLength,
+        StringBuilder buffer,
+        out IntPtr filePart);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
